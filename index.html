@@ -53,7 +53,7 @@ const APP_KEY = '';
 const STOPS = [
   {key:'wip', id:'940GZZLUWIP', name:'Wimbledon Park', bound:'eastbound'},
   {key:'cst', id:'940GZZLUCST', name:'Cannon Street',  bound:'westbound'},
-  {key:'wim', id:'940GZZLUWIM', name:'Wimbledon',      bound:'eastbound'}
+  {key:'wim', id:'940GZZLUWIM', name:'Wimbledon',      bound:'eastbound', terminus:true}
 ];
 const POLL_MS = 15000, STALE_S = 45, MAX_ROWS = 5;
 const API = 'https://api.tfl.gov.uk';
@@ -166,8 +166,9 @@ function draw(s){
   const age = st.at == null ? null : (performance.now() - st.at) / 1000;
   const old = age != null && age > STALE_S;
   const live = (st.trains || []).filter(t => remaining(t, st) > -20);
-  const mine = live.filter(t => t.bound === s.bound);
-  const rest = live.filter(t => t.bound !== s.bound);
+  const isDep = t => !/^wimbledon$/i.test(t.dest || '') && (t.dest || t.bound === s.bound);
+  const mine = s.terminus ? live.filter(isDep) : live.filter(t => t.bound === s.bound);
+  const rest = s.terminus ? live.filter(t => !isDep(t)) : live.filter(t => t.bound !== s.bound);
 
   ui.banner.hidden = !(st.err || old);
   if(st.err){
@@ -201,11 +202,13 @@ function draw(s){
     ui.list.append(el('li', 'empty', 'No data yet.'));
   }else{
     if(!mine.length) ui.list.append(el('li', 'empty', live.length
-      ? `TfL has no ${s.bound} trains listed for this station right now. It is listing ${live.length} in another direction or with an unclear platform.`
+      ? (s.terminus
+          ? `TfL is not listing any trains departing here right now. It is listing ${live.length} that end their journey here (shown below).`
+          : `TfL has no ${s.bound} trains listed for this station right now. It is listing ${live.length} in another direction or with an unclear platform.`)
       : 'TfL is listing no District line trains for this station right now. Check the station display.'));
     mine.slice(0, MAX_ROWS).forEach(t => addRow(t, false));
     if(st.other && rest.length){
-      ui.list.append(el('li', 'oth', 'Other direction or unconfirmed platform'));
+      ui.list.append(el('li', 'oth', s.terminus ? 'Arriving and ending here (not departures)' : 'Other direction or unconfirmed platform'));
       rest.slice(0, MAX_ROWS).forEach(t => addRow(t, true));
     }
   }
