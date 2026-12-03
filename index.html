@@ -41,7 +41,7 @@ button:focus-visible{outline:3px solid var(--green);outline-offset:2px}
 <body>
 <main>
 <h1>District line live</h1>
-<p class="sub">Train arrival predictions from TfL, refreshed every 15 seconds.</p>
+<p class="sub">Train arrival predictions from TfL, refreshed every 10 seconds.</p>
 <div id="status" role="status">Checking line status…</div>
 <div id="cards"></div>
 <p class="note">Times are TfL’s own predictions, shown unaltered. If a card turns amber or red, its data is out of date: check the station display.</p>
@@ -50,12 +50,19 @@ button:focus-visible{outline:3px solid var(--green);outline-offset:2px}
 // Optional: paste a free TfL API key (api-portal.tfl.gov.uk) to avoid rate limits.
 const APP_KEY = '';
 
+// National Rail platform 5 card. Free key: raildata.org.uk, subscribe to "Live Departure Board"
+// (version 1.1) and paste the Consumer key below. If requests fail, copy the exact address
+// shown on that product's Specification tab into RAIL_BASE.
+const RAIL_KEY = '';
+const RAIL_BASE = 'https://api1.raildata.org.uk/1010-live-departure-board-dep1_1/LDBWS/api/20220120';
+const RAIL_POLL_MS = 15000, RAIL_STALE_S = 60;
+
 const STOPS = [
-  {key:'wip', id:'940GZZLUWIP', name:'Wimbledon Park', bound:'eastbound'},
   {key:'cst', id:'940GZZLUCST', name:'Cannon Street',  bound:'westbound'},
+  {key:'wip', id:'940GZZLUWIP', name:'Wimbledon Park', bound:'eastbound'},
   {key:'wim', id:'940GZZLUWIM', name:'Wimbledon',      bound:'eastbound', terminus:true}
 ];
-const POLL_MS = 15000, STALE_S = 45, MAX_ROWS = 5;
+const POLL_MS = 10000, STALE_S = 45, MAX_ROWS = 5;
 const API = 'https://api.tfl.gov.uk';
 const qs = APP_KEY ? '?app_key=' + encodeURIComponent(APP_KEY) : '';
 const S = {}, UI = {};
@@ -234,6 +241,144 @@ async function loadStatus(){
   }
 }
 
+/* ---------- National Rail: Wimbledon platform 5 to London Waterloo ---------- */
+const RS = {trains:null, at:null, when:null, err:null, busy:false, other:true}, RUI = {};
+
+async function getRail(path){
+  let timer;
+  const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(Object.assign(new Error('National Rail did not respond in time'), {known:true})), 10000); });
+  const go = async () => {
+    const r = await fetch(RAIL_BASE + path, {cache:'no-store', headers:{'x-apikey':RAIL_KEY}});
+    if(!r.ok) throw Object.assign(new Error(r.status === 401 || r.status === 403 ? 'National Rail rejected the API key. Check RAIL_KEY.' : r.status === 429 ? 'National Rail rate limit reached.' : 'National Rail returned error ' + r.status), {known:true});
+    return r.json();
+  };
+  try{ return await Promise.race([go(), timeout]); }
+  catch(e){
+    if(e && e.known) throw e;
+    throw new Error('The request to National Rail was blocked or failed (' + ((e && e.message) || 'unknown error') + '). Check RAIL_BASE, or the service may not allow requests from a web page.');
+  }finally{ clearTimeout(timer); }
+}
+
+function ukSecs(){
+  const p = new Intl.DateTimeFormat('en-GB', {timeZone:'Europe/London', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false}).formatToParts(new Date());
+  const g = k => +p.find(x => x.type === k).value;
+  return (g('hour') % 24) * 3600 + g('minute') * 60 + g('second');
+}
+function secsTo(hhmm){
+  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm || '');
+  if(!m) return null;
+  let d = (+m[1]) * 3600 + (+m[2]) * 60 - ukSecs();
+  if(d < -43200) d += 86400;
+  return d;
+}
+function railTrain(x){
+  const d0 = (x.destination && x.destination[0]) || {};
+  const est = String(x.etd || '').trim();
+  return {
+    dest:d0.locationName || '', via:d0.via || '', sched:x.std || '', est,
+    plat:x.platform == null ? '' : String(x.platform).trim(),
+    cancelled:!!x.isCancelled || /cancel/i.test(est),
+    op:x.operator || '', len:x.length || '', reason:x.cancelReason || x.delayReason || ''
+  };
+}
+const railExp = t => /^\d{1,2}:\d{2}$/.test(t.est) ? t.est : (/on time/i.test(t.est) ? t.sched : null);
+
+function buildRail(){
+  const card = el('section', 'card');
+  const head = el('div', 'head');
+  head.append(el('h2', '', 'Wimbledon platform 5'), el('span', 'dir', 'To London Waterloo'));
+  const banner = el('div', 'banner'); banner.hidden = true;
+  const list = el('ul', 'list');
+  const foot = el('div', 'foot');
+  const when = el('span', '', 'Waiting for data…');
+  const btn = el('button', '', 'Hide other platforms'); btn.type = 'button'; btn.hidden = true;
+  btn.addEventListener('click', () => { RS.other = !RS.other; drawRail(); });
+  foot.append(when, btn);
+  card.append(head, banner, list, foot);
+  document.getElementById('cards').append(card);
+  Object.assign(RUI, {banner, list, when, btn});
+}
+
+async function loadRail(){
+  if(!RAIL_KEY){ drawRail(); return; }
+  if(RS.busy) return;
+  RS.busy = true;
+  try{
+    const d = await getRail('/GetDepartureBoard/WIM?numRows=15&filterCrs=WAT&filterType=to&timeWindow=120');
+    if(!d || typeof d !== 'object') throw new Error('Unexpected reply from National Rail');
+    RS.trains = (d.trainServices || []).map(railTrain);
+    RS.at = performance.now(); RS.when = new Date(); RS.err = null;
+  }catch(e){
+    RS.err = e.message;
+  }finally{
+    RS.busy = false; drawRail();
+  }
+}
+
+function drawRail(){
+  const ui = RUI;
+  if(!RAIL_KEY){
+    ui.banner.hidden = false; ui.banner.className = 'banner warn';
+    ui.banner.textContent = 'Needs a free National Rail API key. Add it as RAIL_KEY near the top of this file.';
+    ui.list.replaceChildren(); ui.btn.hidden = true; ui.when.textContent = 'No live data yet';
+    return;
+  }
+  const age = RS.at == null ? null : (performance.now() - RS.at) / 1000;
+  const old = age != null && age > RAIL_STALE_S;
+  ui.banner.hidden = !(RS.err || old);
+  if(RS.err){
+    ui.banner.className = 'banner err';
+    ui.banner.textContent = RS.err + (age != null ? ` Showing data from ${Math.round(age)} seconds ago.` : '');
+  }else if(old){
+    ui.banner.className = 'banner warn';
+    ui.banner.textContent = `No update for ${Math.round(age)} seconds. Times below may be wrong.`;
+  }
+
+  const live = (RS.trains || []).map(t => ({t, exp:railExp(t)})).filter(o => {
+    if(o.t.cancelled || !o.exp) return true;
+    const s = secsTo(o.exp);
+    return s === null || s > -60;
+  });
+  const mine = live.filter(o => o.t.plat === '5');
+  const rest = live.filter(o => o.t.plat !== '5');
+
+  ui.list.className = 'list' + (old || RS.err ? ' old' : '');
+  ui.list.replaceChildren();
+  const addRow = (o, muted) => {
+    const t = o.t, li = el('li', 'row'), time = el('div', 't');
+    const secs = o.exp ? secsTo(o.exp) : null;
+    if(t.cancelled){ time.textContent = 'Cancelled'; time.style.fontSize = '1.05rem'; time.style.color = 'var(--bad)'; }
+    else if(o.exp){
+      time.textContent = o.exp;
+      if(secs !== null) time.append(el('small', '', secs < 30 ? 'Due' : 'in ' + Math.max(1, Math.round(secs / 60)) + ' min'));
+    }else{ time.textContent = t.est || 'No time'; time.style.fontSize = '1.05rem'; }
+    const info = el('div');
+    info.append(el('div', 'd', t.dest ? 'To ' + t.dest + (t.via ? ' ' + t.via : '') : 'Destination not given by National Rail'));
+    const bits = [t.plat ? 'Platform ' + t.plat : 'Platform not yet confirmed', t.sched ? 'Scheduled ' + t.sched : '', !t.cancelled && /on time/i.test(t.est) ? 'On time' : ''].filter(Boolean).join(' · ');
+    info.append(el('div', 'm', bits));
+    const op = [t.op, t.len ? t.len + ' coaches' : ''].filter(Boolean).join(' · ');
+    if(op) info.append(el('div', 'm', op));
+    if(t.reason) info.append(el('div', 'm', t.reason));
+    if(muted) li.style.opacity = '.7';
+    li.append(time, info);
+    ui.list.append(li);
+  };
+
+  if(RS.at == null){
+    ui.list.append(el('li', 'empty', RS.err ? 'No data yet.' : 'Loading…'));
+  }else{
+    if(!mine.length) ui.list.append(el('li', 'empty', 'National Rail lists no platform 5 trains to London Waterloo right now.' + (rest.length ? ` It lists ${rest.length} on another platform or with the platform not yet confirmed (shown below). Platforms are often confirmed only a few minutes before departure.` : '')));
+    mine.slice(0, 6).forEach(o => addRow(o, false));
+    if(RS.other && rest.length){
+      ui.list.append(el('li', 'oth', 'Not on platform 5 (other or unconfirmed platform)'));
+      rest.slice(0, 6).forEach(o => addRow(o, true));
+    }
+  }
+  ui.btn.hidden = !rest.length;
+  ui.btn.textContent = RS.other ? 'Hide other platforms' : `Show other platforms (${rest.length})`;
+  ui.when.textContent = RS.when ? `Updated ${clock(RS.when)} · ${Math.round(age)}s ago` : 'Waiting for data…';
+}
+
 STOPS.forEach(s => { S[s.key] = {trains:null, at:null, when:null, err:null, busy:false, other:true}; build(s); });
 function refresh(){ STOPS.forEach(load); loadStatus(); }
 refresh();
@@ -241,6 +386,11 @@ setInterval(() => { if(!document.hidden) STOPS.forEach(load); }, POLL_MS);
 setInterval(() => { if(!document.hidden) loadStatus(); }, 60000);
 setInterval(() => STOPS.forEach(draw), 1000);
 document.addEventListener('visibilitychange', () => { if(!document.hidden) refresh(); });
+
+buildRail(); loadRail();
+setInterval(() => { if(!document.hidden) loadRail(); }, RAIL_POLL_MS);
+setInterval(drawRail, 1000);
+document.addEventListener('visibilitychange', () => { if(!document.hidden) loadRail(); });
 </script>
 </body>
 </html>
